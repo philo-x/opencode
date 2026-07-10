@@ -1,0 +1,151 @@
+# syntax=docker/dockerfile:1
+#
+# Java intranet image for linux/arm64.
+# Build on an external-network ARM machine, deploy to an internal ARM machine.
+#
+# Build:
+# docker build \
+#   --build-arg OPENCODE_VERSION=1.17.15 \
+#   --build-arg USER_ID=0 \
+#   --build-arg GROUP_ID=0 \
+#   --build-arg APT_MIRROR=http://mirrors.aliyun.com/ubuntu-ports \
+#   --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+#   -t dev-apaas-harbor-app.mis.bcs/ai/opencode-java:1.17.15-arm64 \
+#   -f Dockerfile.java-intranet .
+
+FROM eclipse-temurin:21-jdk-noble
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG APT_MIRROR=
+ARG NPM_REGISTRY=https://registry.npmjs.org/
+ARG OPENCODE_VERSION=latest
+ARG JDTLS_TARBALL_URL=https://www.eclipse.org/downloads/download.php?file=/jdtls/snapshots/jdt-language-server-latest.tar.gz
+ARG GRADLE_VERSION=
+ARG GRADLE_DISTRIBUTION_URL=
+ARG USER_ID=1000
+ARG GROUP_ID=1000
+
+ENV LANG=C.UTF-8
+ENV LC_ALL=C.UTF-8
+ENV HOME=/home/opencode
+ENV GRADLE_USER_HOME=/home/opencode/.gradle
+ENV MAVEN_MIRROR_URL=
+ENV GRADLE_PLUGIN_PORTAL_URL=
+ENV NPM_REGISTRY=${NPM_REGISTRY}
+ENV OPENCODE_DISABLE_AUTOUPDATE=true
+ENV OPENCODE_DISABLE_MODELS_FETCH=true
+ENV OPENCODE_DISABLE_LSP_DOWNLOAD=true
+ENV OPENCODE_CONFIG=/home/opencode/.config/opencode/opencode.json
+ENV PATH=/opt/gradle/bin:/home/opencode/.local/bin:${PATH}
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+RUN set -eux; \
+  if [[ -n "${APT_MIRROR}" && -f /etc/apt/sources.list.d/ubuntu.sources ]]; then \
+    sed -i -E "s|http://(archive\|security)\.ubuntu\.com/ubuntu/|${APT_MIRROR}|g; s|http://ports\.ubuntu\.com/ubuntu-ports|${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources; \
+  fi; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    fd-find \
+    git \
+    jq \
+    less \
+    maven \
+    nodejs \
+    npm \
+    openssh-client \
+    procps \
+    python3 \
+    ripgrep \
+    tar \
+    unzip \
+    vim-tiny \
+    zip; \
+  ln -sf /usr/bin/fdfind /usr/local/bin/fd; \
+  rm -rf /var/lib/apt/lists/*
+
+# Running natively on arm64: npm detects the platform and installs the arm64
+# opencode binary automatically. No cross-compilation needed.
+RUN set -eux; \
+  npm config set registry "${NPM_REGISTRY}"; \
+  npm config set audit false; \
+  npm config set fund false; \
+  npm install -g \
+    bun \
+    "opencode-ai@${OPENCODE_VERSION}" \
+    bash-language-server \
+    dockerfile-language-server-nodejs \
+    yaml-language-server; \
+  opencode --version
+
+RUN set -eux; \
+  if [[ "${USER_ID}" != "0" ]]; then \
+    if getent passwd "${USER_ID}" >/dev/null; then \
+      EXISTING_USER=$(getent passwd "${USER_ID}" | cut -d: -f1); \
+      if [[ "${EXISTING_USER}" != "opencode" ]]; then \
+        userdel -f "${EXISTING_USER}" || true; \
+      fi; \
+    fi; \
+    if getent group "${GROUP_ID}" >/dev/null; then \
+      EXISTING_GROUP=$(getent group "${GROUP_ID}" | cut -d: -f1); \
+      if [[ "${EXISTING_GROUP}" != "opencode" ]]; then \
+        groupdel "${EXISTING_GROUP}" || true; \
+      fi; \
+    fi; \
+    if ! getent group opencode >/dev/null; then \
+      groupadd --gid "${GROUP_ID}" opencode; \
+    fi; \
+    if ! getent passwd opencode >/dev/null; then \
+      useradd --uid "${USER_ID}" --gid "${GROUP_ID}" --create-home --shell /bin/bash opencode; \
+    fi; \
+  fi; \
+  mkdir -p \
+    /home/opencode/.cache/opencode/bin/jdtls \
+    /home/opencode/.config/opencode \
+    /home/opencode/.gradle/init.d \
+    /home/opencode/.local/share/opencode \
+    /home/opencode/.m2 \
+    /workspace; \
+  if [[ -n "${JDTLS_TARBALL_URL}" ]]; then \
+    curl -fsSL "${JDTLS_TARBALL_URL}" -o /tmp/jdtls.tar.gz; \
+    tar -xzf /tmp/jdtls.tar.gz -C /home/opencode/.cache/opencode/bin/jdtls; \
+    rm -f /tmp/jdtls.tar.gz; \
+  fi; \
+  if [[ -n "${GRADLE_DISTRIBUTION_URL}" ]]; then \
+    curl -fsSL "${GRADLE_DISTRIBUTION_URL}" -o /tmp/gradle.zip; \
+    unzip -q /tmp/gradle.zip -d /opt; \
+    rm -f /tmp/gradle.zip; \
+    if [[ -n "${GRADLE_VERSION}" && -d "/opt/gradle-${GRADLE_VERSION}" ]]; then \
+      ln -s "/opt/gradle-${GRADLE_VERSION}" /opt/gradle; \
+    else \
+      find /opt -maxdepth 1 -type d -name 'gradle-*' | sort | tail -n 1 | xargs -I{} ln -s {} /opt/gradle; \
+    fi; \
+  fi; \
+  chown -R "${USER_ID}:${GROUP_ID}" /home/opencode /workspace /opt/gradle* 2>/dev/null || true
+
+RUN cat >/usr/local/bin/opencode-java-entrypoint <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p "$HOME/.config/opencode" "$HOME/.m2" "$GRADLE_USER_HOME/init.d"
+
+if [[ -n "${NPM_REGISTRY:-}" ]]; then
+  npm config set registry "$NPM_REGISTRY" >/dev/null
+  npm config set audit false >/dev/null
+  npm config set fund false >/dev/null
+fi
+
+
+exec opencode "$@"
+EOF
+RUN chmod +x /usr/local/bin/opencode-java-entrypoint
+
+USER ${USER_ID}:${GROUP_ID}
+WORKDIR /workspace
+EXPOSE 4096
+
+ENTRYPOINT ["opencode-java-entrypoint"]
+CMD ["serve", "--hostname", "0.0.0.0", "--port", "4096"]
